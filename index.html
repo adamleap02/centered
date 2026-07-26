@@ -249,6 +249,12 @@
   .piece-thumb{aspect-ratio:1; background:var(--bg-elev-2); display:flex; align-items:center; justify-content:center; overflow:hidden; position:relative;}
   .piece-thumb img{width:100%; height:100%; object-fit:cover;}
   .piece-thumb svg{width:38%; height:38%; opacity:.3;}
+  .thumb-upload-btn{
+    position:absolute; right:6px; bottom:6px; width:26px; height:26px; border-radius:50%;
+    background:rgba(0,0,0,.55); color:#fff; border:none; font-size:1rem; line-height:1; cursor:pointer;
+    display:flex; align-items:center; justify-content:center;
+  }
+  .thumb-upload-btn:hover{background:var(--accent);}
   .piece-card-body{padding:10px 11px 12px;}
   .piece-card-title{font-weight:700; font-size:.88rem; margin-bottom:3px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;}
   .piece-card-meta{display:flex; align-items:center; justify-content:space-between; gap:6px; margin-top:6px;}
@@ -2642,26 +2648,64 @@ function renderCatalog(){
   }else{
     html+='<div class="piece-grid">'+list.map(pieceCardHtml).join('')+'</div>';
   }
+  html+='<input type="file" id="catalogPhotoInput" accept="image/*" style="display:none;">';
   el.innerHTML=html;
 
   el.querySelector('#catSearch').addEventListener('input',function(e){ catalogFilter.q=e.target.value; renderCatalog(); });
   el.querySelector('#catStatus').addEventListener('change',function(e){ catalogFilter.status=e.target.value; renderCatalog(); });
   el.querySelectorAll('.piece-card').forEach(function(c){
-    c.addEventListener('click',function(){ openPieceDetail(c.dataset.id); });
+    c.addEventListener('click',function(e){
+      if(e.target.closest('[data-upload-piece]')) return;
+      openPieceDetail(c.dataset.id);
+    });
+  });
+  wireUploadBadges(el,'catalogPhotoInput');
+}
+
+var _uploadTargetPieceId=null;
+function uploadPhotoToPiece(id,file){
+  var p=Pieces.find(function(x){return x.id===id;});
+  if(!p) return;
+  fileToImage(file).then(function(img){
+    var dataUrl=downscaleImage(img,900,0.85);
+    p.photos=p.photos||[];
+    p.photos.push(dataUrl);
+    return savePiece(p);
+  }).then(function(){
+    toast('Photo added');
+    render();
+  }).catch(function(){ toast('Could not read that photo'); });
+}
+function wireUploadBadges(el,inputId){
+  var input=el.querySelector('#'+inputId);
+  if(!input) return;
+  el.querySelectorAll('[data-upload-piece]').forEach(function(btn){
+    btn.addEventListener('click',function(e){
+      e.stopPropagation();
+      _uploadTargetPieceId=btn.dataset.uploadPiece;
+      input.click();
+    });
+  });
+  input.addEventListener('change',function(e){
+    var file=e.target.files[0];
+    if(file && _uploadTargetPieceId) uploadPhotoToPiece(_uploadTargetPieceId,file);
+    input.value='';
   });
 }
 
 function pieceCardHtml(p){
   var stars=p.rating?('★'.repeat(p.rating)+'☆'.repeat(5-p.rating)):'';
   var img=(p.photos&&p.photos.length)?p.photos[p.photos.length-1]:p.thumbnail;
-  return '<button class="piece-card" data-id="'+p.id+'">'+
-    '<div class="piece-thumb">'+(img?'<img src="'+img+'">':wheelIconSvg())+'</div>'+
+  return '<div class="piece-card" data-id="'+p.id+'" role="button" tabindex="0">'+
+    '<div class="piece-thumb">'+(img?'<img src="'+img+'">':wheelIconSvg())+
+      '<button class="thumb-upload-btn" data-upload-piece="'+p.id+'" aria-label="Add photo">+</button>'+
+    '</div>'+
     '<div class="piece-card-body">'+
       '<div class="piece-card-title">'+escapeHtml(p.title)+'</div>'+
       '<span class="chip">'+p.formType+'</span>'+
       '<div class="piece-card-meta"><span class="pill-status pill-'+p.status+'">'+STATUS_LABEL[p.status]+'</span>'+
       (stars?'<span class="stars">'+stars+'</span>':'')+'</div>'+
-    '</div></button>';
+    '</div></div>';
 }
 
 function openPieceDetail(id){
@@ -2799,15 +2843,14 @@ function objectNumber(p){
 
 function renderGallery(){
   var el=document.getElementById('view-gallery');
-  var exhibited=Pieces.filter(function(p){ return (p.photos&&p.photos.length) || p.thumbnail; })
-    .sort(function(a,b){ return new Date(b.updatedAt)-new Date(a.updatedAt); });
+  var exhibited=Pieces.slice().sort(function(a,b){ return new Date(b.updatedAt)-new Date(a.updatedAt); });
 
   var html='';
   html+='<div class="gallery-toolbar"><div><h1 style="margin-bottom:2px;">Gallery</h1><p style="margin:0;">Your work, on display.</p></div>'+
     '<button class="btn" id="shareGalleryBtn">Share gallery</button></div>';
 
   if(!exhibited.length){
-    html+='<div class="empty-state">'+wheelIconSvg()+'<h3>Nothing on display yet</h3><p>Add a photo to a piece in Catalog, or finish a session with the camera on, and it\'ll show up here.</p></div>';
+    html+='<div class="empty-state">'+wheelIconSvg()+'<h3>Nothing on display yet</h3><p>Start a session in Studio and it\'ll show up here.</p></div>';
     el.innerHTML=html;
     el.querySelector('#shareGalleryBtn').addEventListener('click',function(){ shareGalleryLink(); });
     return;
@@ -2815,9 +2858,12 @@ function renderGallery(){
 
   html+='<div class="gallery-hall">'+exhibited.map(function(p){
     var img=(p.photos&&p.photos.length) ? p.photos[p.photos.length-1] : p.thumbnail;
+    var frameInner = img
+      ? '<img src="'+img+'">'
+      : '<button class="empty-frame" data-upload-piece="'+p.id+'" style="flex-direction:column;gap:6px;background:none;border:none;cursor:pointer;color:var(--ink-3);width:100%;height:100%;">'+wheelIconSvg()+'<span style="font-size:.7rem;text-transform:uppercase;letter-spacing:.04em;">Add photo</span></button>';
     return '<div class="exhibit" data-piece="'+p.id+'">'+
       '<div class="exhibit-spotlight"></div>'+
-      '<div class="exhibit-frame">'+(img?'<img src="'+img+'">':'<div class="empty-frame">'+wheelIconSvg()+'</div>')+'</div>'+
+      '<div class="exhibit-frame">'+frameInner+'</div>'+
       '<div class="exhibit-pedestal"><div class="pedestal-top"></div><div class="pedestal-column"></div><div class="pedestal-base"></div></div>'+
       '<div class="placard">'+
         '<div class="placard-title">'+escapeHtml(p.title)+'</div>'+
@@ -2826,11 +2872,12 @@ function renderGallery(){
       '</div>'+
       '<div class="exhibit-actions">'+
         '<button class="btn btn-ghost" data-view-piece="'+p.id+'">View piece</button>'+
-        '<button class="btn" data-share-piece="'+p.id+'">Share</button>'+
+        (img?'<button class="btn" data-share-piece="'+p.id+'">Share</button>':'')+
       '</div>'+
     '</div>';
   }).join('')+'</div>';
 
+  html+='<input type="file" id="galleryPhotoInput" accept="image/*" style="display:none;">';
   el.innerHTML=html;
   el.querySelector('#shareGalleryBtn').addEventListener('click',function(){ shareGalleryLink(); });
   el.querySelectorAll('[data-view-piece]').forEach(function(btn){
@@ -2839,6 +2886,7 @@ function renderGallery(){
   el.querySelectorAll('[data-share-piece]').forEach(function(btn){
     btn.addEventListener('click',function(){ sharePieceExhibit(btn.dataset.sharePiece); });
   });
+  wireUploadBadges(el,'galleryPhotoInput');
 }
 
 function shareGalleryLink(){
