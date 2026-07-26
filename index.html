@@ -202,7 +202,7 @@
 
   .cam-wrap{position:relative; border-radius:var(--r-card); overflow:hidden; margin-bottom:var(--sp-4); background:#000; aspect-ratio:4/3;}
   .cam-wrap video{width:100%; height:100%; object-fit:cover; display:block;}
-  .rec-dot{position:absolute; top:10px; left:10px; display:flex; align-items:center; gap:6px; background:rgba(0,0,0,.5); padding:4px 9px; border-radius:var(--r-chip); font-size:.68rem; color:#fff; font-weight:700; letter-spacing:.04em;}
+  .rec-dot{position:absolute; top:48px; left:10px; display:flex; align-items:center; gap:6px; background:rgba(0,0,0,.5); padding:4px 9px; border-radius:var(--r-chip); font-size:.68rem; color:#fff; font-weight:700; letter-spacing:.04em;}
   .rec-dot span{width:8px; height:8px; border-radius:50%; background:#e5484d; animation:pulse 1.4s infinite;}
   @keyframes pulse{0%,100%{opacity:1;} 50%{opacity:.35;}}
   .cam-off-note{padding:var(--sp-4); text-align:center; color:var(--ink-3); font-size:.85rem;}
@@ -402,7 +402,7 @@
   .modal-title{font-family:var(--font-display); font-size:1.3rem; margin-bottom:var(--sp-4);}
   .modal-close-row{display:flex; justify-content:flex-end; margin-bottom:var(--sp-2);}
 
-  #toastLayer{position:fixed; left:0; right:0; bottom:78px; display:flex; flex-direction:column; align-items:center; gap:8px; z-index:200; pointer-events:none;}
+  #toastLayer{position:fixed; left:0; right:0; top:82px; display:flex; flex-direction:column; align-items:center; gap:8px; z-index:200; pointer-events:none;}
   .toast{
     background:var(--ink); color:var(--bg); padding:11px 18px; border-radius:var(--r-chip); font-size:.85rem; font-weight:600;
     box-shadow:0 4px 14px var(--shadow); animation:toastin .25s ease;
@@ -746,9 +746,14 @@ function downscaleImage(img,maxDim,quality){
 
 function toast(msg){
   var layer=document.getElementById('toastLayer');
+  while(layer.children.length>=3){ layer.removeChild(layer.children[0]); }
   var el=document.createElement('div'); el.className='toast'; el.textContent=msg;
   layer.appendChild(el);
-  setTimeout(function(){ el.style.transition='opacity .3s'; el.style.opacity='0'; setTimeout(function(){ el.remove(); },320); },3200);
+  setTimeout(function(){
+    if(!el.parentNode) return;
+    el.style.transition='opacity .3s'; el.style.opacity='0';
+    setTimeout(function(){ el.remove(); },320);
+  },3200);
 }
 function speak(text){
   if(!Profile.settings.voice) return;
@@ -763,7 +768,7 @@ function speak(text){
 
 /* ================= storage layer ================= */
 
-var DB_NAME='centered-db', DB_VERSION=1;
+var DB_NAME='centered-db', DB_VERSION=2;
 var storageMode='idb'; // 'idb' | 'memory'
 var _memPieces=[], _memBlobs={}, _memProfile=null;
 var _db=null;
@@ -778,6 +783,7 @@ function openDB(){
       if(!db.objectStoreNames.contains('pieces')) db.createObjectStore('pieces',{keyPath:'id'});
       if(!db.objectStoreNames.contains('blobs')) db.createObjectStore('blobs',{keyPath:'id'});
       if(!db.objectStoreNames.contains('profile')) db.createObjectStore('profile',{keyPath:'id'});
+      if(!db.objectStoreNames.contains('events')) db.createObjectStore('events',{keyPath:'id',autoIncrement:true});
     };
     req.onsuccess=function(){ resolve(req.result); };
     req.onerror=function(){ reject(req.error||new Error('idb-open-failed')); };
@@ -873,6 +879,42 @@ function showStorageBanner(){
   b.classList.add('show');
 }
 
+/* ================= local interaction log =================
+   Entirely on-device, never transmitted anywhere — purely so the app's
+   own behavior (which coaching fires, whether auto-advance gets cancelled,
+   which questions get asked, where errors happen) can be reviewed later
+   to find real UX feedback instead of guessing at it. */
+var EVENT_LOG_CAP=500;
+var _memEvents=[];
+function logEvent(name,detail){
+  var entry={ts:new Date().toISOString(),name:name,detail:detail||{}};
+  _memEvents.push(entry);
+  if(_memEvents.length>EVENT_LOG_CAP) _memEvents.shift();
+  if(storageMode==='idb'){
+    idbPut('events',entry).catch(function(){});
+    idbGetAll('events').then(function(all){
+      if(all.length>EVENT_LOG_CAP){
+        all.sort(function(a,b){ return a.id-b.id; });
+        var excess=all.slice(0,all.length-EVENT_LOG_CAP);
+        excess.forEach(function(e){ idbDelete('events',e.id).catch(function(){}); });
+      }
+    }).catch(function(){});
+  }
+}
+function getRecentEvents(){
+  if(storageMode==='idb') return idbGetAll('events').then(function(all){ return all.sort(function(a,b){ return new Date(b.ts)-new Date(a.ts); }); });
+  return Promise.resolve(_memEvents.slice().reverse());
+}
+function clearEventLog(){
+  _memEvents=[];
+  if(storageMode==='idb'){
+    return idbGetAll('events').then(function(all){
+      return Promise.all(all.map(function(e){ return idbDelete('events',e.id); }));
+    });
+  }
+  return Promise.resolve();
+}
+
 /* ================= state ================= */
 
 var Pieces=[];
@@ -904,6 +946,7 @@ function awardXP(amount,label){
   var afterLvl=levelFromXp(Profile.xp);
   toast('+'+amount+' XP · '+label);
   if(afterLvl>beforeLvl){
+    logEvent('level_up',{level:afterLvl});
     setTimeout(function(){ toast('Level up! Lv.'+afterLvl+' — '+levelTitle(afterLvl)); },550);
   }
 }
@@ -925,6 +968,7 @@ function grantBadge(id){
   if(Profile.badges.some(function(b){return b.id===id;})) return false;
   Profile.badges.push({id:id,earnedAt:new Date().toISOString()});
   var b=BADGES.find(function(x){return x.id===id;});
+  logEvent('badge_earned',{id:id});
   setTimeout(function(){ toast('Badge unlocked: '+(b?b.name:id)); },250);
   return true;
 }
@@ -1040,12 +1084,14 @@ function makeAnalyzer(video){
 /* ================= rendering: shell ================= */
 
 function switchView(name){
+  if(name!==currentView) logEvent('view_switch',{to:name});
   if(currentView==='studio' && name!=='studio' && !Session) stopCameraPreview();
   currentView=name;
   document.querySelectorAll('.view').forEach(function(v){ v.classList.remove('active'); });
   document.getElementById('view-'+name).classList.add('active');
   document.querySelectorAll('.tab').forEach(function(t){ t.classList.toggle('active', t.dataset.view===name); });
   render();
+  window.scrollTo(0,0);
 }
 
 function render(){
@@ -1222,6 +1268,7 @@ function startSession(){
     toast("Your pace mode works best with the camera on — without it, you'll need to advance stages yourself.");
   }
 
+  logEvent('session_start',{type:studioDraft.sessionType,mode:studioDraft.mode,driveMode:driveMode,camEnabled:Session.camEnabled,viewpoint:studioDraft.viewpoint});
   switchView('studio');
   if(Session.camEnabled) setupCamera(Session.viewpoint,null);
   runTimerLoop();
@@ -1324,12 +1371,14 @@ function failCamera(msg){
   if(!Session) return;
   Session.camEnabled=false;
   Session.lastCameraError=msg;
+  logEvent('camera_error',{message:msg});
   toast(msg);
   renderStudioActiveSoft();
 }
 
 function retryCamera(){
   if(!Session) return;
+  logEvent('camera_retry',{});
   Session.lastCameraError=null;
   Session.camEnabled=true;
   renderStudioActiveSoft();
@@ -1485,6 +1534,7 @@ function startAutoAdvanceCountdown(){
 
 function cancelAutoAdvance(){
   if(!Session) return;
+  logEvent('auto_advance_cancelled',{stage:Session.stages[Session.stageIndex].key});
   clearInterval(Session.pendingAdvanceHandle);
   Session.pendingAdvance=null;
   Session.readinessBuf=[];
@@ -1754,6 +1804,7 @@ function clearReadinessState(){
 function nextStage(auto){
   clearReadinessState();
   if(Session.stageIndex<Session.stages.length-1){
+    logEvent('stage_advance',{auto:!!auto,from:Session.stages[Session.stageIndex].key,to:Session.stages[Session.stageIndex+1].key});
     Session.stageIndex++;
     Session.remaining=Session.stages[Session.stageIndex].duration||0;
     announceStage(false);
@@ -1887,6 +1938,7 @@ function openAskPanel(){
   function showAnswer(entry){
     var box=wrap.querySelector('#askAnswer');
     var stage=Session.stages[Session.stageIndex];
+    logEvent('ask_question',{stage:stage.key,matchedId:entry?entry.id:null});
     if(!entry){
       box.innerHTML='<p style="margin:0;">I don\'t have a specific answer for that yet — here\'s what I know about <b>'+stage.name+'</b>:</p>'+
         '<ul style="padding-left:1.1em;color:var(--ink-2);">'+stage.tips.map(function(t){ return '<li>'+t+'</li>'; }).join('')+'</ul>';
@@ -2070,6 +2122,7 @@ function finishSession(rating,status,notes){
       }
     });
 
+    logEvent('session_end',{type:s.type,rating:rating,status:status,durationSec:s.elapsedSec,stagesCompleted:stagesCompleted.length,fullSequence:fullSeq});
     Promise.all([savePiece(s.piece), saveProfile()]).then(function(){
       awardXP(xpTotal,'session logged');
       checkBadges();
@@ -2098,6 +2151,7 @@ function startGlazeSession(piece,isNewPiece){
     notes:{glazeNames:'',method:'dip',coats:2,cone:'6',outcome:''}
   };
   Session={isGlazing:true, piece:piece, isNewPiece:isNewPiece};
+  logEvent('session_start',{type:'glazing',mode:isNewPiece?'new':'continue'});
   switchView('studio');
 }
 
@@ -2182,6 +2236,7 @@ function identifyActivePhoto(isAuto){
   var photo=glazeActivePhoto();
   if(!photo){ toast('Add a photo first'); return; }
   var result=computePieceMask(photo);
+  logEvent('glaze_identify',{ok:result.ok,auto:!!isAuto});
   if(!result.ok){
     photo.mask=null; photo.maskCanvas=null;
     toast("Couldn't clearly separate your piece from the background — try a plainer background behind it, or use Paint/Drop manually.");
@@ -2343,6 +2398,7 @@ function applySuggestedPalette(paletteId){
   if(!photo){ toast('Add a photo first'); return; }
   var pal=SUGGESTED_PALETTES.filter(function(p){return p.id===paletteId;})[0];
   if(!pal) return;
+  logEvent('glaze_palette_apply',{paletteId:paletteId});
   var glazes=pal.glazeIds.map(function(id){ return GLAZE_LIBRARY.filter(function(g){return g.id===id;})[0]; });
   var colorA=glazes[0].color, colorB=glazes[1]?glazes[1].color:glazes[0].color;
   var S=GLAZE_CANVAS_SIZE;
@@ -2443,6 +2499,7 @@ function exitGlazeSession(){
 function finishGlazeSession(){
   function doFinish(){
     var gs=GlazeState, p=gs.piece;
+    logEvent('glaze_session_end',{savedMockups:gs.savedMockups.length,method:gs.notes.method,cone:gs.notes.cone});
     p.photos=p.photos||[];
     gs.savedMockups.forEach(function(url){ p.photos.push(url); });
     p.sessions=p.sessions||[];
@@ -2583,7 +2640,10 @@ function renderGlazeStudio(el){
     var g=GLAZE_LIBRARY.filter(function(x){return x.id===chip.dataset.glaze;})[0];
     gs.colorId=g.id; gs.color=g.color; gs.finish=g.finish;
     var photo=glazeActivePhoto();
-    if(photo && photo.maskCanvas){ photo.recolorColor=g.color; photo.recolorFinish=g.finish; }
+    if(photo && photo.maskCanvas){
+      photo.recolorColor=g.color; photo.recolorFinish=g.finish;
+      logEvent('glaze_recolor',{glazeId:g.id});
+    }
     renderGlazeStudioSoft();
   });
 
@@ -2672,6 +2732,7 @@ function uploadPhotoToPiece(id,file){
     p.photos.push(dataUrl);
     return savePiece(p);
   }).then(function(){
+    logEvent('photo_added',{source:currentView});
     toast('Photo added');
     render();
   }).catch(function(){ toast('Could not read that photo'); });
@@ -3022,9 +3083,9 @@ function renderProgress(){
   ensureWeek();
   var el=document.getElementById('view-progress');
   var lvl=levelFromXp(Profile.xp);
-  var lo=xpForLevel(lvl-1<0?0:lvl-1), hi=xpForLevel(lvl);
-  var lvl0 = lvl===1?0:xpForLevel(lvl-1);
-  var pct = hi>lo ? Math.round(((Profile.xp-lvl0)/(hi-lvl0))*100) : 100;
+  var lvl0 = lvl<=1 ? 0 : xpForLevel(lvl);
+  var hi = xpForLevel(lvl+1);
+  var pct = hi>lvl0 ? Math.round(((Profile.xp-lvl0)/(hi-lvl0))*100) : 100;
 
   var html='';
   html+='<h1>Progress</h1>';
@@ -3159,6 +3220,53 @@ function openConfirm(title,msg,onYes){
 
 /* ================= settings ================= */
 
+function openInteractionLogModal(){
+  var wrap=document.createElement('div');
+  wrap.innerHTML='<div class="modal-title">Interaction log</div><p>Loading…</p>';
+  openModal(wrap);
+  getRecentEvents().then(function(events){
+    var tallies={};
+    events.forEach(function(e){ tallies[e.name]=(tallies[e.name]||0)+1; });
+    var summaryHtml=Object.keys(tallies).sort(function(a,b){return tallies[b]-tallies[a];}).map(function(name){
+      return '<div style="display:flex;justify-content:space-between;font-size:.82rem;padding:3px 0;"><span>'+name+'</span><span style="font-family:var(--font-mono);color:var(--ink-3);">'+tallies[name]+'</span></div>';
+    }).join('') || '<p style="color:var(--ink-3);">Nothing logged yet — use the app a bit, then check back here.</p>';
+
+    var listHtml=events.slice(0,150).map(function(e){
+      var time=new Date(e.ts).toLocaleString();
+      var detailStr=Object.keys(e.detail||{}).length ? JSON.stringify(e.detail) : '';
+      return '<div style="padding:6px 0;border-bottom:1px solid var(--border);font-size:.78rem;">'+
+        '<div style="display:flex;justify-content:space-between;"><b>'+e.name+'</b><span style="color:var(--ink-3);">'+time+'</span></div>'+
+        (detailStr?'<div style="color:var(--ink-3);font-family:var(--font-mono);word-break:break-all;">'+escapeHtml(detailStr)+'</div>':'')+
+      '</div>';
+    }).join('');
+
+    wrap.innerHTML='<div class="modal-title">Interaction log</div>'+
+      '<p style="margin:0 0 10px;">'+events.length+' events recorded on this device'+(events.length>150?' (showing the 150 most recent)':'')+'.</p>'+
+      '<h3>By type</h3>'+summaryHtml+
+      '<h3 style="margin-top:14px;">Recent events</h3>'+
+      '<div style="max-height:280px;overflow-y:auto;">'+(listHtml||'<p style="color:var(--ink-3);">Nothing yet.</p>')+'</div>'+
+      '<div class="btn-row" style="margin-top:14px;"><button class="btn" id="clearLogBtn">Clear log</button><button class="btn btn-primary btn-block" id="exportLogBtn">Export log</button></div>'+
+      '<button class="btn btn-block" id="logDoneBtn" style="margin-top:10px;">Done</button>';
+
+    wrap.querySelector('#logDoneBtn').addEventListener('click',closeModal);
+    wrap.querySelector('#clearLogBtn').addEventListener('click',function(){
+      openConfirm('Clear the interaction log?','This only clears the log — your pieces and progress stay untouched.',function(){
+        clearEventLog().then(function(){ closeModal(); closeModal(); toast('Log cleared'); });
+      });
+    });
+    wrap.querySelector('#exportLogBtn').addEventListener('click',function(){
+      var data=JSON.stringify({exportedAt:new Date().toISOString(),events:events},null,2);
+      if(window.claude && window.claude.downloads){
+        window.claude.downloads.save({filename:'centered-interaction-log.json',data:data}).then(function(){ toast('Log exported'); }).catch(function(){ toast("Couldn't export here"); });
+      }else if(navigator.clipboard && navigator.clipboard.writeText){
+        navigator.clipboard.writeText(data).then(function(){ toast('Log copied to clipboard'); }).catch(function(){ toast("Couldn't copy — try again"); });
+      }else{
+        toast('Export not available in this browser');
+      }
+    });
+  });
+}
+
 function openSettings(){
   var wrap=document.createElement('div');
   wrap.innerHTML=
@@ -3173,6 +3281,8 @@ function openSettings(){
       '<button data-p="quick" class="'+(Profile.settings.pace==='quick'?'active':'')+'">Quick</button></div></div>'+
     '<div class="field"><label>Back up your log</label><div class="btn-row"><button class="btn btn-block" id="exportBtn">Export as file</button><button class="btn btn-block" id="importBtn">Import file</button></div>'+
     '<input type="file" id="importFile" accept="application/json" style="display:none;"></div>'+
+    '<div class="field"><label>Interaction log</label><p style="margin:0 0 8px;font-size:.78rem;">A local, on-device record of what you actually do in the app — which stages get skipped, which coaching fires, when auto-advance gets cancelled — so real use can surface feedback instead of guesswork. Never leaves your device unless you export it.</p>'+
+      '<button class="btn btn-block" id="viewLogBtn">View interaction log</button></div>'+
     '<div class="field"><label style="color:var(--danger);">Danger zone</label><button class="btn btn-danger btn-block" id="clearBtn">Clear all data</button></div>';
 
   wrap.querySelector('#voiceChk').addEventListener('change',function(e){ Profile.settings.voice=e.target.checked; saveProfile(); });
@@ -3207,10 +3317,13 @@ function openSettings(){
     };
     reader.readAsText(file);
   });
+  wrap.querySelector('#viewLogBtn').addEventListener('click',openInteractionLogModal);
+
   wrap.querySelector('#clearBtn').addEventListener('click',function(){
     openConfirm('Clear everything?','This deletes every piece, session, and badge. Export a backup first if you want to keep it.',function(){
       Promise.all(Pieces.map(function(p){return deletePieceStore(p.id);})).then(function(){
         Pieces=[]; Profile=defaultProfile(); saveProfile();
+        clearEventLog();
         closeModal(); closeModal(); render();
         toast('All data cleared');
       });
