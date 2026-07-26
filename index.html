@@ -2105,9 +2105,11 @@ function addGlazePhotoFile(file){
     var dataUrl=downscaleImage(img,1100,0.88);
     var im=new Image();
     im.onload=function(){
-      GlazeState.photos.push({img:im,dataUrl:dataUrl,ops:[]});
+      GlazeState.photos.push({img:im,dataUrl:dataUrl,ops:[],mask:null,maskCanvas:null,recolorColor:null});
       GlazeState.activePhotoIndex=GlazeState.photos.length-1;
       renderGlazeStudioSoft();
+      toast('Identifying your piece…');
+      setTimeout(function(){ identifyActivePhoto(true); },30);
     };
     im.src=dataUrl;
   }).catch(function(){ toast('Could not read that photo'); });
@@ -2115,6 +2117,81 @@ function addGlazePhotoFile(file){
 
 function renderGlazeStudioSoft(){
   if(currentView==='studio' && Session && Session.isGlazing) renderGlazeStudio(document.getElementById('view-studio'));
+}
+
+/* Classical (non-ML) segmentation: flood-fills inward from every border pixel,
+   spreading through neighbors of similar color. Whatever the flood never reaches
+   is treated as the piece. Works best with a fairly plain, contrasting background
+   behind the piece — it's a color-similarity heuristic, not object recognition. */
+function computePieceMask(photo){
+  var S=GLAZE_CANVAS_SIZE;
+  var c=document.createElement('canvas'); c.width=S; c.height=S;
+  var cx=c.getContext('2d');
+  var img=photo.img, iw=img.naturalWidth||img.width, ih=img.naturalHeight||img.height;
+  var side=Math.min(iw,ih), sx=(iw-side)/2, sy=(ih-side)/2;
+  cx.drawImage(img,sx,sy,side,side,0,0,S,S);
+  var data=cx.getImageData(0,0,S,S).data;
+  var n=S*S;
+  var visited=new Uint8Array(n);
+  var queue=new Int32Array(n);
+  var qHead=0, qTail=0;
+  var THRESH=30;
+  function idx(x,y){ return y*S+x; }
+  function seed(x,y){ var i=idx(x,y); if(!visited[i]){ visited[i]=1; queue[qTail++]=i; } }
+  for(var x=0;x<S;x++){ seed(x,0); seed(x,S-1); }
+  for(var y=0;y<S;y++){ seed(0,y); seed(S-1,y); }
+  while(qHead<qTail){
+    var i=queue[qHead++];
+    var x=i%S, y=(i/S)|0, p=i*4;
+    var r0=data[p], g0=data[p+1], b0=data[p+2];
+    for(var d=0;d<4;d++){
+      var nx=x+(d===0?1:d===1?-1:0), ny=y+(d===2?1:d===3?-1:0);
+      if(nx<0||ny<0||nx>=S||ny>=S) continue;
+      var ni=idx(nx,ny);
+      if(visited[ni]) continue;
+      var np=ni*4;
+      var dist=Math.abs(r0-data[np])+Math.abs(g0-data[np+1])+Math.abs(b0-data[np+2]);
+      if(dist<THRESH){ visited[ni]=1; queue[qTail++]=ni; }
+    }
+  }
+  var fgCount=0;
+  var maskData=new Uint8ClampedArray(n*4);
+  for(var k=0;k<n;k++){
+    var isFg=!visited[k];
+    if(isFg) fgCount++;
+    var mp=k*4;
+    maskData[mp]=255; maskData[mp+1]=255; maskData[mp+2]=255;
+    maskData[mp+3]=isFg?255:0;
+  }
+  var fgFrac=fgCount/n;
+  if(fgFrac<0.02 || fgFrac>0.94){ return {ok:false}; }
+  var maskCanvas=document.createElement('canvas'); maskCanvas.width=S; maskCanvas.height=S;
+  maskCanvas.getContext('2d').putImageData(new ImageData(maskData,S,S),0,0);
+  photo.maskCanvas=maskCanvas;
+  photo.mask=true;
+  return {ok:true};
+}
+
+function identifyActivePhoto(isAuto){
+  var photo=glazeActivePhoto();
+  if(!photo){ toast('Add a photo first'); return; }
+  var result=computePieceMask(photo);
+  if(!result.ok){
+    photo.mask=null; photo.maskCanvas=null;
+    toast("Couldn't clearly separate your piece from the background — try a plainer background behind it, or use Paint/Drop manually.");
+    return;
+  }
+  photo.recolorColor=GlazeState.color;
+  photo.recolorFinish=GlazeState.finish;
+  renderGlazeStudioSoft();
+  if(!isAuto) toast('Piece identified — tap a glaze to see it applied.');
+  else toast('Piece identified — tap a glaze to try it.');
+}
+
+function clearRecolor(){
+  var photo=glazeActivePhoto(); if(!photo) return;
+  photo.recolorColor=null;
+  drawGlazeCanvas();
 }
 
 function drawGlazeCanvas(){
@@ -2135,6 +2212,17 @@ function drawGlazeCanvas(){
   var img=photo.img, iw=img.naturalWidth||img.width, ih=img.naturalHeight||img.height;
   var side=Math.min(iw,ih), sx=(iw-side)/2, sy=(ih-side)/2;
   ctx.drawImage(img,sx,sy,side,side,0,0,S,S);
+  if(photo.recolorColor && photo.maskCanvas){
+    var fillC=document.createElement('canvas'); fillC.width=S; fillC.height=S;
+    var fctx=fillC.getContext('2d');
+    fctx.fillStyle=photo.recolorColor; fctx.fillRect(0,0,S,S);
+    fctx.globalCompositeOperation='destination-in';
+    fctx.drawImage(photo.maskCanvas,0,0);
+    ctx.save();
+    ctx.globalCompositeOperation='color';
+    ctx.drawImage(fillC,0,0);
+    ctx.restore();
+  }
   photo.ops.forEach(function(op){ drawGlazeOp(ctx,op); });
   ctx.globalCompositeOperation='source-over'; ctx.globalAlpha=1;
 }
@@ -2392,6 +2480,17 @@ function renderGlazeStudio(el){
 
   html+='<div class="glaze-canvas-wrap"><canvas id="glazeCanvas" width="'+GLAZE_CANVAS_SIZE+'" height="'+GLAZE_CANVAS_SIZE+'"></canvas></div>';
 
+  var activePhoto=glazeActivePhoto();
+  if(activePhoto){
+    html+='<div class="btn-row" style="margin-bottom:8px;">'+
+      '<button class="btn" id="identifyBtn">'+(activePhoto.maskCanvas?'Re-identify piece':'Identify piece')+'</button>'+
+      (activePhoto.recolorColor?'<button class="btn btn-ghost" id="clearRecolorBtn">Clear recolor</button>':'')+
+    '</div>';
+    html+='<p class="angle-note" style="margin:-4px 0 12px;">'+(activePhoto.maskCanvas
+      ? 'Piece identified — tap any glaze above to recolor it instantly.'
+      : 'Tap "Identify piece" to auto-detect it from the background, then glazes will apply directly to it. Works best with a plain background behind your piece — this is a color heuristic, not object recognition.')+'</p>';
+  }
+
   html+='<div class="segmented" style="margin-bottom:var(--sp-3);" id="glazeToolSeg">'+
     '<button data-tool="paint" class="'+(gs.tool==='paint'?'active':'')+'">Paint</button>'+
     '<button data-tool="drop" class="'+(gs.tool==='drop'?'active':'')+'">Drop</button>'+
@@ -2465,6 +2564,10 @@ function renderGlazeStudio(el){
   el.querySelector('#glazeToolSeg').addEventListener('click',function(e){ var b=e.target.closest('button'); if(!b) return; gs.tool=b.dataset.tool; renderGlazeStudioSoft(); });
   el.querySelector('#undoGlazeBtn').addEventListener('click',undoGlazeOp);
   el.querySelector('#clearGlazeBtn').addEventListener('click',clearGlazeAngle);
+  var identifyBtn=el.querySelector('#identifyBtn');
+  if(identifyBtn) identifyBtn.addEventListener('click',function(){ identifyActivePhoto(false); });
+  var clearRecolorBtn=el.querySelector('#clearRecolorBtn');
+  if(clearRecolorBtn) clearRecolorBtn.addEventListener('click',function(){ clearRecolor(); renderGlazeStudioSoft(); });
   el.querySelector('#brushSizeInput').addEventListener('input',function(e){ gs.brushSize=Number(e.target.value); });
   el.querySelector('#brushOpacityInput').addEventListener('input',function(e){ gs.brushOpacity=Number(e.target.value)/100; });
   el.querySelector('#glazeBlendSeg').addEventListener('click',function(e){ var b=e.target.closest('button'); if(!b) return; gs.blend=b.dataset.blend; renderGlazeStudioSoft(); });
@@ -2473,6 +2576,8 @@ function renderGlazeStudio(el){
     var chip=e.target.closest('[data-glaze]'); if(!chip) return;
     var g=GLAZE_LIBRARY.filter(function(x){return x.id===chip.dataset.glaze;})[0];
     gs.colorId=g.id; gs.color=g.color; gs.finish=g.finish;
+    var photo=glazeActivePhoto();
+    if(photo && photo.maskCanvas){ photo.recolorColor=g.color; photo.recolorFinish=g.finish; }
     renderGlazeStudioSoft();
   });
 
